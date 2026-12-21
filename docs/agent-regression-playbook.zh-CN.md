@@ -440,22 +440,28 @@ Slint 构建注意：
 
 真实根因：
 
-- 目标机 Wayland/EGL 使用 vendor `libmali`（`/etc/ld.so.conf.d/00-aarch64-mali.conf`），
-  Wayland EGL 初始化失败；winit 在同时设置 `DISPLAY` 和 `WAYLAND_DISPLAY` 时优先
-  选择 Wayland，FemtoVG 无法创建 OpenGL 表面。
+- v0.1.4/v0.1.5 的 Linux 发布 workflow 在 `Build desktop binaries once` 显式覆盖
+  `LOCALSEND_GUI_FEATURES: backend-femtovg`，绕过了
+  `scripts/build-linux-desktop.sh` 默认的 `backend-femtovg-wgpu,backend-software`，
+  也违背了文档中“release 使用 wgpu”的约定。
+- 目标机 Devuan/aarch64 + labwc 使用 vendor libmali：`eglGetDisplay(wl_display)`
+  会把它当 X11 Display* 调用 `XNoOp` 崩溃；
+  `eglGetPlatformDisplayEXT(EGL_PLATFORM_WAYLAND_EXT)` 的 `eglInitialize` 也返回
+  `EGL_NOT_INITIALIZED (0x3001)`。因此 glutin/FemtoVG OpenGL ES 在原生 Wayland
+  无法创建表面；而 Mesa PanVK Vulkan 已安装且支持 `VK_KHR_wayland_surface`。
 - Slint/winit 在 `about_to_wait` 记录渲染器/窗口创建错误但不结束事件循环，应用侧又
   `let _ = ui.show()` 丢弃错误，于是留下无窗口的幽灵进程。
-- 同一二进制在仅移除 `WAYLAND_DISPLAY` 强制 X11/XWayland 后立即正常显示。
+- 不要把“强制 X11/XWayland”当作修复；那只是绕过原生 Wayland 失败。
 
 修复与门禁：
 
-- Linux GUI 在 `DISPLAY` 与 Wayland 环境同时存在时默认切到 X11（移除
-  `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`，`GDK_BACKEND=x11`）；`LOCALSEND_GUI_WAYLAND=1`
-  可显式保留 Wayland。
+- Linux 发布构建恢复默认 `backend-femtovg-wgpu,backend-software`，去掉 workflow 的
+  `backend-femtovg` 覆盖；`scripts/build-linux-desktop.sh` 拒绝缺少
+  `backend-femtovg-wgpu` 的 Linux 打包特征。
 - GUI 启动后 10 秒内没有收到 winit 窗口事件时记录错误并退出，不能静默存活。
 - 托盘 Quit 清理 `gui-control.sock`，不能依赖 GUI 正常 Drop。
-- 单元测试覆盖显示后端选择；Linux 真机验收必须确认有真实窗口（`wmctrl`/截图），
-  不能只检查 `localsend` 进程存在。
+- 真机验收必须确认原生 Wayland 窗口（`wlrctl toplevel list` / `grim` 截图），
+  不能只看 `localsend` 进程或 XWayland `wmctrl` 窗口。
 
 ## 4. 推荐排障顺序
 

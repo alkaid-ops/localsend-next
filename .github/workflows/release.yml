@@ -111,8 +111,6 @@ jobs:
 
       - name: Build desktop binaries once
         shell: bash
-        env:
-          LOCALSEND_GUI_FEATURES: backend-femtovg
         run: ./scripts/build-linux-desktop.sh "${{ matrix.arch }}"
 
       - name: Package Linux formats

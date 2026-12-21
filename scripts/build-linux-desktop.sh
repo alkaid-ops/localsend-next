@@ -4,6 +4,14 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ARCH=${1:-$(uname -m)}
 GUI_FEATURES=${LOCALSEND_GUI_FEATURES:-backend-femtovg-wgpu,backend-software}
+case ",$GUI_FEATURES," in
+    *,backend-femtovg-wgpu,*)
+        ;;
+    *)
+        printf 'Linux GUI build must include backend-femtovg-wgpu (native Wayland Vulkan); got: %s\n' "$GUI_FEATURES" >&2
+        exit 64
+        ;;
+esac
 
 case "$ARCH" in
     x86_64)
