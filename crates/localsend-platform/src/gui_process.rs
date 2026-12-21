@@ -33,7 +33,12 @@ pub fn read_gui_pid() -> Option<u32> {
 }
 
 pub fn terminate_gui_process() -> bool {
-    terminate_pid_file(gui_pid_path(), process_is_gui)
+    let terminated = terminate_pid_file(gui_pid_path(), process_is_gui);
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(crate::gui_actions::gui_control_endpoint());
+    }
+    terminated
 }
 
 pub fn gui_process_is_running() -> bool {
@@ -269,6 +274,13 @@ mod tests {
             drop(guard);
         }
         assert_eq!(read_tray_pid(), None);
+        #[cfg(unix)]
+        {
+            let endpoint = crate::gui_actions::gui_control_endpoint();
+            fs::write(&endpoint, b"stale").unwrap();
+            assert!(!terminate_gui_process());
+            assert!(!endpoint.exists());
+        }
         unsafe {
             if let Some(previous) = previous {
                 std::env::set_var("LOCALSEND_CONFIG_DIR", previous);

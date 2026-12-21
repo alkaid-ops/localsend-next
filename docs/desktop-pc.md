@@ -23,6 +23,11 @@ localsend-gui-slint / localsend-tui / localsend-tray
 - Linux 桌面入口默认启动 `localsend-tray`；tray 是生命周期所有者，负责启动 owned daemon、打开 GUI、重启和退出。
 - Linux 托盘图标无法创建时，tray 不退出，而是打开 GUI 并继续持有 owned daemon；GUI 关闭后再清理 daemon。没有托盘运行环境时仍可显式使用 `localsend-launcher`，AppImage 可通过 `--launcher` 选择该模式。
 - Linux 的 GUI 和 tray 文件/消息对话框固定使用 GTK3 后端，不依赖 xdg-desktop-portal 或 zenity。
+- Linux 下若同时存在 X11/XWayland `DISPLAY` 和 Wayland 环境，GUI 默认移除
+  `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` 并走 X11，避开部分 Wayland/vendor EGL
+  无法创建 FemtoVG OpenGL 表面的环境；设置 `LOCALSEND_GUI_WAYLAND=1` 可显式
+  切回 Wayland。GUI 正常显示后 10 秒内仍没有收到窗口事件会退出并写入错误日志，
+  不再留下无窗口的幽灵进程。
 - Slint GUI 是纯前端。GUI 关闭不会停止 daemon，GUI 也不自行拉起 daemon。
 - 直接运行 `localsend-tui` 只连接已有 daemon；daemon 未运行时显示错误并重试。
 - 直接运行 `localsendd` 创建 Persistent daemon，不跟随 tray 或 GUI 退出。

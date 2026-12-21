@@ -23,11 +23,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use winit::event::{ElementState, WindowEvent as WinitWindowEvent};
 use winit::keyboard::{Key, ModifiersState};
 
 static SYSTEM_DARK_THEME: OnceLock<bool> = OnceLock::new();
+static GUI_WINDOW_EVENT_SEEN: AtomicBool = AtomicBool::new(false);
+static GUI_WINDOW_STARTUP_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+const GUI_WINDOW_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 thread_local! {
     static ACTIVE_LANGUAGE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
@@ -258,6 +262,47 @@ pub fn run_main() -> anyhow::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_x11_preferred(
+    display: Option<&str>,
+    has_wayland: bool,
+    wayland_opt_in: Option<&str>,
+) -> bool {
+    let has_display = display.is_some_and(|value| !value.trim().is_empty());
+    let explicitly_wayland = wayland_opt_in.map(str::trim).is_some_and(|value| {
+        value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes")
+    });
+    has_display && has_wayland && !explicitly_wayland
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_display_backend() {
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let wayland_socket = std::env::var("WAYLAND_SOCKET").ok();
+    let wayland_opt_in = std::env::var("LOCALSEND_GUI_WAYLAND").ok();
+    let has_wayland = wayland_display
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || wayland_socket
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+    if !linux_x11_preferred(display.as_deref(), has_wayland, wayland_opt_in.as_deref()) {
+        return;
+    }
+    // SAFETY: this runs on the main thread before Slint/winit or any worker
+    // thread starts. Prefer XWayland when available: some Wayland/vendor-EGL
+    // stacks cannot create the FemtoVG OpenGL surface and otherwise leave the
+    // GUI alive without a window. LOCALSEND_GUI_WAYLAND=1 opts back into it.
+    unsafe {
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+}
+
 fn run_main_inner() -> anyhow::Result<()> {
     let arguments: Vec<String> = std::env::args().collect();
     if !arguments.iter().any(|argument| argument == "--window") {
@@ -265,6 +310,8 @@ fn run_main_inner() -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    configure_linux_display_backend();
     let gui_identity = transport::endpoint_path().to_string_lossy().into_owned();
     let gui_lock_name = scoped_lock_name("localsend-gui", &gui_identity);
     let Some(_gui_lock) = InstanceLock::try_acquire(&gui_lock_name)? else {
@@ -273,9 +320,17 @@ fn run_main_inner() -> anyhow::Result<()> {
     };
     let _gui_pid = GuiPidGuard::acquire()?;
     clipboard_payload::cleanup_old_images();
+    GUI_WINDOW_EVENT_SEEN.store(false, Ordering::Release);
+    GUI_WINDOW_STARTUP_TIMED_OUT.store(false, Ordering::Release);
     let worker = DaemonWorker::spawn();
     let ui = build_app(worker.commands, worker.events, AppOptions::from_process())?;
     ui.run()?;
+    if GUI_WINDOW_STARTUP_TIMED_OUT.load(Ordering::Acquire) {
+        anyhow::bail!(
+            "LocalSend GUI did not create a visible window within {} seconds",
+            GUI_WINDOW_STARTUP_TIMEOUT.as_secs()
+        );
+    }
     Ok(())
 }
 
@@ -366,6 +421,7 @@ pub fn build_app(
         let titlebar_applied = titlebar_applied.clone();
         let mut modifiers = ModifiersState::default();
         move |_, event| {
+            GUI_WINDOW_EVENT_SEEN.store(true, Ordering::Release);
             // The winit window does not exist until the first event arrives, so
             // the title bar is decorated here rather than right after show().
             if !titlebar_applied.get()
@@ -1560,6 +1616,18 @@ pub fn build_app(
         }
     });
 
+    if options.restore_window && !options.minimized {
+        slint::Timer::single_shot(GUI_WINDOW_STARTUP_TIMEOUT, move || {
+            if !GUI_WINDOW_EVENT_SEEN.load(Ordering::Acquire) {
+                GUI_WINDOW_STARTUP_TIMED_OUT.store(true, Ordering::Release);
+                eprintln!(
+                    "LocalSend GUI did not receive a window event within {} seconds",
+                    GUI_WINDOW_STARTUP_TIMEOUT.as_secs()
+                );
+                let _ = slint::quit_event_loop();
+            }
+        });
+    }
     if options.minimized
         && let Some(snapshot) = latest_snapshot.borrow().as_ref()
     {
@@ -2912,7 +2980,9 @@ fn present_main_window(weak: &Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else {
         return;
     };
-    let _ = ui.show();
+    if let Err(error) = ui.show() {
+        eprintln!("LocalSend GUI could not show the main window: {error}");
+    }
     ui.window().set_minimized(false);
     apply_immersive_titlebar(&ui);
     activate_current_application_window();
@@ -2920,7 +2990,9 @@ fn present_main_window(weak: &Weak<AppWindow>) {
     let weak = ui.as_weak();
     slint::Timer::single_shot(Duration::from_millis(150), move || {
         if let Some(ui) = weak.upgrade() {
-            let _ = ui.show();
+            if let Err(error) = ui.show() {
+                eprintln!("LocalSend GUI could not show the main window: {error}");
+            }
             ui.window().set_minimized(false);
             apply_immersive_titlebar(&ui);
             activate_current_application_window();
@@ -2934,6 +3006,8 @@ fn ui_is_english() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::linux_x11_preferred;
     use super::{
         ACTIVE_LANGUAGE, SelectionState, WindowPlacement, WindowState, acceptance_file_choices,
         add_selected_paths, clipboard_paste_shortcut, color_label, language_label, theme_label,
@@ -2951,6 +3025,18 @@ mod tests {
     fn init_test_backend() {
         static BACKEND: OnceLock<()> = OnceLock::new();
         BACKEND.get_or_init(i_slint_backend_testing::init_integration_test_with_mock_time);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_display_backend_prefers_x11_when_xwayland_is_available() {
+        assert!(linux_x11_preferred(Some(":0"), true, None));
+        assert!(linux_x11_preferred(Some(":0"), true, Some("0")));
+        assert!(!linux_x11_preferred(Some(":0"), true, Some("1")));
+        assert!(!linux_x11_preferred(Some(":0"), true, Some("yes")));
+        assert!(!linux_x11_preferred(Some(":0"), false, None));
+        assert!(!linux_x11_preferred(None, true, None));
+        assert!(!linux_x11_preferred(Some("  "), true, None));
     }
 
     #[test]

@@ -429,6 +429,34 @@ Slint 构建注意：
   做类型检查；没有真机时明确标注 UNVERIFIED。
   本轮已用该目标检查 `backend-femtovg-wgpu,backend-software` 组合，通过。
 
+### 3.14 Linux Wayland 下 GUI 进程存活但没有窗口
+
+历史症状：
+
+- 安装 Linux 发布包后从桌面入口/托盘打开主界面，`localsend` 进程和 `gui.pid` 存在，
+  `gui-control.sock` 也在，但桌面没有窗口；
+- `wlrctl toplevel list` 为空，`WAYLAND_DEBUG=1` 看不到 `xdg_toplevel`；
+- `localsend-gui.log` 为空，进程不退出，看起来像“假启动”。
+
+真实根因：
+
+- 目标机 Wayland/EGL 使用 vendor `libmali`（`/etc/ld.so.conf.d/00-aarch64-mali.conf`），
+  Wayland EGL 初始化失败；winit 在同时设置 `DISPLAY` 和 `WAYLAND_DISPLAY` 时优先
+  选择 Wayland，FemtoVG 无法创建 OpenGL 表面。
+- Slint/winit 在 `about_to_wait` 记录渲染器/窗口创建错误但不结束事件循环，应用侧又
+  `let _ = ui.show()` 丢弃错误，于是留下无窗口的幽灵进程。
+- 同一二进制在仅移除 `WAYLAND_DISPLAY` 强制 X11/XWayland 后立即正常显示。
+
+修复与门禁：
+
+- Linux GUI 在 `DISPLAY` 与 Wayland 环境同时存在时默认切到 X11（移除
+  `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`，`GDK_BACKEND=x11`）；`LOCALSEND_GUI_WAYLAND=1`
+  可显式保留 Wayland。
+- GUI 启动后 10 秒内没有收到 winit 窗口事件时记录错误并退出，不能静默存活。
+- 托盘 Quit 清理 `gui-control.sock`，不能依赖 GUI 正常 Drop。
+- 单元测试覆盖显示后端选择；Linux 真机验收必须确认有真实窗口（`wmctrl`/截图），
+  不能只检查 `localsend` 进程存在。
+
 ## 4. 推荐排障顺序
 
 ### GUI 看起来没反应
